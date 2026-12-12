@@ -885,6 +885,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
+    /// counted header) whose one predecessor counted the iteration and folded the limit into
+    /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -4643,6 +4647,80 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD (as `larp-gpu`'s
+/// `Host::is_amd` decides), enabling AMD-only workarounds (such as BVH
+/// builder atomic UAV fences) without affecting other GPUs.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_amd`] said the host GPU is AMD.
+pub(super) fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
+/// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
+/// not, and pays for globally coherent UAVs for nothing). The variable is
+/// read once; the host is asked at each call (it is told when the device
+/// is made).
+pub fn coherent_views_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_COHERENT_VIEWS"));
+    asked.unwrap_or_else(host_is_amd)
+}
+
+/// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
+/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
+/// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
+/// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
+pub fn bvh_fences_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| larp_core::switch::asked("LARP_BVH_FENCES"))
+        .unwrap_or_else(|| HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
+/// scalarize non-constant indices with `dx.op.waveReadLaneFirst.i32` before
+/// the view/sampler heap clamp: on by default on Windows AMD GPUs where
+/// [`super::WINDOWS_AMD_DEFAULTS`] says so (`HOST_IS_AMD && !on_wine()`), off
+/// on NVIDIA and under Wine (vkd3d-proton), and overrideable via
+/// `LARP_HEAP_FIRST_LANE=0|1`.
+///
+/// Table-backed descriptors come from `dx.op.rawBufferLoad.f32` (a VGPR).
+/// On Windows `amdxc64.dll` (RDNA 2, RDNA 3, and RDNA 4 — #151, #636),
+/// passing a non-scalar VGPR into `createHandleFromHeap(..., nonuniform=false)`
+/// in pixel shaders (such as `d36148c34da53e8c` / `35dff73759428365`) can
+/// miscompile into an out-of-bounds view-heap address and remove the device
+/// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00/larp-amd
+/// `5d7f95f`) so compute shaders keep per-lane indices intact.
+pub fn heap_first_lane_enabled() -> bool {
+    // Read once: this runs for every heap handle lowered. The host's vendor
+    // stays live, as the device is made after the first translations.
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_HEAP_FIRST_LANE"));
+    heap_first_lane_default(host_is_amd(), super::on_wine(), asked)
+}
+
+/// [`heap_first_lane_for`] with the AMD Windows defaults this build has
+/// ([`super::WINDOWS_AMD_DEFAULTS`]).
+pub(super) fn heap_first_lane_default(is_amd: bool, on_wine: bool, asked: Option<bool>) -> bool {
+    heap_first_lane_for(super::WINDOWS_AMD_DEFAULTS, is_amd, on_wine, asked)
+}
+
+/// [`heap_first_lane_enabled`]'s rule: as `asked` says, else on an AMD host
+/// outside Wine when the AMD Windows defaults (`defaults`) are on.
+pub(super) fn heap_first_lane_for(
+    defaults: bool,
+    is_amd: bool,
+    on_wine: bool,
+    asked: Option<bool>,
+) -> bool {
+    asked.unwrap_or(defaults && is_amd && !on_wine)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -4712,6 +4790,58 @@ pub fn set_host_nvidia(nvidia: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Default for [`ps_keep_waterfall_enabled`]; set once at device startup
+/// (`true` only on Windows AMD GPUs without native `SV_Barycentrics`, i.e.
+/// RDNA 1 / RX 5000).
+static PS_KEEP_WATERFALL_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PS_KEEP_WATERFALL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sets the host default for [`ps_keep_waterfall_enabled`].
+pub fn set_ps_keep_waterfall_default(on: bool) {
+    PS_KEEP_WATERFALL_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether pixel shaders keep the console's own bounded waterfall loops instead
+/// of collapsing `offset_at` loops into `createHandleFromHeap(..., nonUniform=true)`.
+///
+/// On Windows AMD RDNA 1 (`amdxc64.dll`), `createHandleFromHeap(..., nonUniform=true)`
+/// feeding implicit-LOD `dx.op.sample` / `sampleBias` triggers a WQM waterfall
+/// deadlock (`DXGI_ERROR_DEVICE_HUNG` `0x887A0006`, `PAGE FAULT: NONE`, #417).
+/// Keeping the console's bounded waterfall loop keeps `nonUniform=false` with
+/// pixel-exact per-lane sampling. Default ON on Windows AMD without native
+/// `SV_Barycentrics` (RDNA 1), OFF elsewhere, overrideable via
+/// `LARP_PS_KEEP_WATERFALL=0|1`.
+pub fn ps_keep_waterfall_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PS_KEEP_WATERFALL.get() {
+        return v;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let override_val = *OVERRIDE.get_or_init(|| {
+        parse_ps_keep_waterfall_override(std::env::var("LARP_PS_KEEP_WATERFALL").ok().as_deref())
+    });
+    override_val.unwrap_or_else(|| PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn parse_ps_keep_waterfall_override(override_val: Option<&str>) -> Option<bool> {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => Some(true),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -> bool {
+    parse_ps_keep_waterfall_override(override_val).unwrap_or(default)
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -4884,6 +5014,10 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -4929,7 +5063,30 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
+/// too: a program may then also be translated with the forms for 32 lanes
+/// ([`with_forced_wave32`]).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program that does not translate for 64
+/// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
+/// them), which such a host takes either way.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -5185,6 +5342,28 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        let writes_uavs = insts().any(|i| {
+            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
+        });
+        // A compute program whose threads hand each other data through memory across its group
+        // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
+        // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
+        // on a WGP (two CUs with separate caches), where a read after the barrier can observe
+        // stale bytes rewritten by the other CU (tearing NPC mouths in `0aa7934094794dbf`,
+        // #1119). On for AMD hosts; `LARP_COHERENT_VIEWS=0`/`1` forces it. (Ported from
+        // blueoutpost/CNF-Larp-linux-amd.)
+        if matches!(x.native.stage, HwStage::Cs)
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| {
+                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                    && i.name().contains("load")
+            })
+            && coherent_views_enabled()
+        {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -5577,6 +5756,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -6103,6 +6283,23 @@ impl<'a> Lower<'a> {
         Ok(if high { r_hi } else { r_lo })
     }
 
+    /// A store through the typed UAV handle `h` that writes nothing (to the last index there
+    /// is, past every view: the host drops it), so the handle counts as written as well as
+    /// read. dxil-spirv declares a heap UAV handle only read as a view of its own marked
+    /// NonWritable, and Mesa then takes its loads as free to reorder and cache: RADV leaves
+    /// them in the CU's cache across a group barrier, and they miss what the group's waves on
+    /// the WGP's other CU wrote through the handles that store (`Shader::coherent_views`).
+    fn written_too(&mut self, c: usize, h: V, float: bool) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let past = self.s.m.i32(u32::MAX);
+        let zero = self.s.m.i32(0);
+        let zero = if float { self.as_float(zero) } else { zero };
+        let mask = self.s.m.i8(0xF);
+        let void = self.s.t.void;
+        let name = if float { "bufferStore.f32" } else { "bufferStore.i32" };
+        self.s.op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
+    }
+
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
     /// `v_add_f16` gives it: added in f32 and rounded to 16 bits as MODE says there
     /// ([`Self::f16_narrow`]).
@@ -6127,12 +6324,18 @@ impl<'a> Lower<'a> {
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
     /// which no `v_add_f16` writes.
-    /// That needs every lane of a full wave there to be read: refused where not every lane
-    /// runs, in a thread group that does not fill its waves, and for each half-wave on its
-    /// own (half a sum is no sum).
+    /// On a host wave of 64 lanes where not every lane runs, the lanes that are elsewhere
+    /// count as the console's do (it masks them to +0): a partner's partial sum is read from
+    /// the first lane there is of the partner's run of lanes, and is +0 without one. Two host
+    /// waves of 32 can only exchange where every lane runs: refused elsewhere, in a thread
+    /// group that does not fill its waves, and for each half-wave on its own (half a sum is
+    /// no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
-        let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
+        let threads = self
+            .s
+            .threads
+            .ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
         }
@@ -6150,24 +6353,63 @@ impl<'a> Lower<'a> {
         } else {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
-        if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+        if !every && halves {
+            need(self.cur_ir);
             return Err(WHERE);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lane = self
+            .s
+            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (high, low, zero) = (
+            self.s.m.i32(0xFFFF_0000),
+            self.s.m.i32(0xFFFF),
+            self.s.m.i32(0),
+        );
+        // the lanes that are here, when not all are
+        let here = (!every).then(|| {
+            self.s.flags |= flags::WAVE_OPS;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let r = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+        });
+        // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let Some((lo, hi)) = here else {
+                return l.read_lane(v, base);
+            };
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, lo, hi);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth =
+                l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            // (no lane there: this one, which is here; the read is not used)
+            let from = l.s.m.select(c, any, from, lane);
+            let got = l.read_lane(v, from);
+            l.s.m.select(c, any, got, zero)
+        };
         let mut sum = x;
         for step in 0..if halves { 5 } else { 6 } {
             let bit = self.s.m.i32(1 << step);
-            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
-            let theirs = self.read_lane(sum, partner);
+            let mut partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            if !every {
+                let run = self.s.m.i32(!((1 << step) - 1));
+                partner = self.s.m.bin(c, Bin::And, partner, run);
+            }
+            let theirs = first_of(self, sum, partner, 1 << step);
             sum = self.add_halves(sum, theirs);
         }
-        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
-        let first = self.read_lane(x, zero);
+        let first = first_of(self, x, zero, 1);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
         let mine = self.s.m.bin(c, Bin::Or, first, sum);
@@ -10690,7 +10932,16 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if let Some(live) = live {
-            let r = match &inst.fields {
+            // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
+        // Darner builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
+        let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
                     self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
                     return Ok(());
@@ -10711,6 +10962,15 @@ impl<'a> Lower<'a> {
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
+        // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
+        // Darner builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
         }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -10850,6 +11110,14 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
+    /// writes visible across all thread groups before subsequent accesses.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -17989,17 +18257,25 @@ impl<'a> Lower<'a> {
                 let kind = if scalar_uint { 0x105 } else { 0x405 };
                 let h = self.handle(site, src, false, (10 | u, kind))?;
                 let ret = self.s.t.res_ret_i32;
-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
+                let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, false);
+                }
+                r
             } else {
                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
-                self.s.op(
+                let r = self.s.op(
                     c,
                     "bufferLoad.f32",
                     Attr::ReadOnly,
                     self.s.t.res_ret,
                     68,
                     &[h, index, iu],
-                )
+                );
+                if uav && self.s.coherent_views {
+                    self.written_too(c, h, true);
+                }
+                r
             }
         } else {
             let mask_bits = (1u8 << count) - 1;
@@ -18434,6 +18710,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // (`LARP_LOOP_EXIT`: counted and limited by the branch that led here)
+                let next = self.latch_next[&b];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -18534,7 +18817,28 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
+                // and the limit leaves through the branch's other side, the loop's exit)
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    if super::loop_report() {
+                        let over = self.over_limit(next);
+                        let no = self.s.m.bool(false);
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    if super::loop_report() {
+                        let no = self.s.m.bool(false);
+                        let stopped = self.s.m.select(self.cur, cond, no, stop);
+                        self.report_limit(h, stopped);
+                    }
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -18592,10 +18896,85 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_ahead(to, p);
+        if super::loop_report() {
+            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
+            self.report_limit(to, stop);
+        }
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
+    /// block `latch` is a latch whose only predecessor is `from` (branching to it or to
+    /// `other`) and `other` lies outside the loop. `from` then counts the iteration and leaves
+    /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
+    /// its one exit, where the latch's own count would add a second one, a return from the
+    /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
+    /// made AMD's compiler keep the values of the whole program live through its loops
+    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // (Not where the other side is itself a back edge, "continue" of an outer loop: that
+        // edge must keep its own count, `count_iteration`, which the fold would skip.)
+        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
+        if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
+            return None;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        if preds(latch).any(|q| q != from) {
+            return None;
+        }
+        // the natural loop of the back edge latch -> h
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        // (`h` starts inside, so the walk never goes past it)
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(h)
+    }
+
+    /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the
+    /// limit of loop `to`) say which program and loop, in a block only they run. The code
+    /// after it goes on in the block after that block (`self.cur`).
+    fn report_limit(&mut self, to: usize, stop: V) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[to].offset as u32;
+        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+        self.end_guarded(at, &[]);
+    }
+
+    /// Whether count `next` is at or above the iteration limit, in the current block.
+    fn over_limit(&mut self, next: V) -> V {
+        let limit = self.iteration_limit();
+        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
+    }
+
+    /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
+    /// in the current block; the caller hands the count to the header's phi.
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.iteration_limit();
+        let over = self.s.m.cmp(c, p, next, limit);
+        (over, next)
+    }
+
+    /// The iteration limit of this program's loops, as a constant.
+    fn iteration_limit(&mut self) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -18613,24 +18992,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
-            // The loop report: the lanes the limit stops here say which
-            // program and loop, in a block only they run. The back edge
-            // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
-        }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        self.s.m.i32(limit)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -18673,7 +19035,9 @@ impl<'a> Lower<'a> {
     /// a lane can take on its way there: each step back adds the branch a lane took on that
     /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
     /// the edge dead. A back edge forgets the branches (the loop redefines their
-    /// conditions); so does a loop's exit, taken at the iteration limit too. A branch the
+    /// conditions); so does a loop's exit, taken at the iteration limit too (also a forward
+    /// branch into a latch of its own that `LARP_LOOP_EXIT` counts, [`Self::folded_latch`]:
+    /// its other side, the loop's exit, takes the lanes the limit stops). A branch the
     /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
     /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
     /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
@@ -18722,6 +19086,10 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // (`LARP_LOOP_EXIT`: a branch that counts its loop's latch also leaves
+                    // the loop at the limit, whatever its condition says)
+                    && !self.latch_next.contains_key(&taken)
+                    && !self.latch_next.contains_key(&not_taken)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
@@ -19721,6 +20089,253 @@ mod int_image_load_tests {
             (false, HwStage::Cs, false),
         ] {
             assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+        }
+    }
+
+    #[test]
+    fn ps_keep_waterfall_override_table() {
+        for (default, override_val, expected) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(""), false),
+            (true, Some(""), true),
+            (false, Some("invalid"), false),
+            (true, Some("invalid"), true),
+            (false, Some("1"), true),
+            (false, Some("true"), true),
+            (false, Some("ON"), true),
+            (true, Some("0"), false),
+            (true, Some("false"), false),
+            (true, Some("OFF"), false),
+            (true, Some(" 0 "), false),
+            (false, Some(" 1 "), true),
+        ] {
+            assert_eq!(
+                super::ps_keep_waterfall_for(default, override_val),
+                expected,
+                "default={default} override={override_val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ps_keep_waterfall_keeps_offset_loop_in_pixel_only() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                super::TEST_PS_KEEP_WATERFALL.set(None);
+            }
+        }
+        let _guard = ResetGuard;
+
+        const VCC_LO: u8 = 106;
+        const EXEC_LO: u8 = 126;
+        let s_load_dwordx8_soffset = |dst: u8, base: u8, soffset: u8| -> [u32; 2] {
+            [
+                0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                (soffset as u32) << 25,
+            ]
+        };
+        let v_cmp_eq_u32 = |src0: u16, vsrc1: u8| -> u32 {
+            0x7C00_0000 | (0xC2 << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        };
+        let s_and_saveexec_b32 = |sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | ((sdst as u32) << 16) | (0x3C << 8) | (src0 as u32)
+        };
+        let s_xor_b32 = |sdst: u8, src0: u8, src1: u8| -> u32 {
+            0x8000_0000 | (0x12 << 23) | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+        };
+        let s_cbranch_execnz = |rel_dwords: i16| -> u32 {
+            0xBF80_0000 | (9 << 16) | (rel_dwords as u16) as u32
+        };
+
+        let run = |stage: HwStage, keep: bool| -> (resource::Resources, super::Lowered, Vec<(bool, bool)>) {
+            let mut words = vec![s_mov_b32(1, 0x80)];
+            if stage == HwStage::Cs {
+                words.push(s_mov_b32(5, 0x80));
+                words.extend_from_slice(&s_load_dwordx4(8, 4));
+            }
+            // Per-lane descriptor byte offset in v1 (lane_id * 32) and 2D coords in v2, v3.
+            words.extend_from_slice(&vop3(0x365, 0, 193, 128, 0)); // v_mbcnt_lo_u32_b32 v0, -1, 0
+            words.push(vop2(0x1A, 1, 0, 128 + 5)); // v_lshlrev_b32 v1, 5, v0
+            words.push(vop1(0x001, 2, 128)); // v_mov_b32 v2, 0
+            words.push(vop1(0x001, 3, 128)); // v_mov_b32 v3, 0
+            words.push(s_mov_b32(20, EXEC_LO)); // save EXEC
+
+            let loop_start = words.len();
+            words.push(vop1(0x002, 22, 256 + 1)); // v_readfirstlane_b32 s22, v1
+            words.push(v_cmp_eq_u32(22, 1)); // v_cmp_eq_u32 vcc_lo, s22, v1
+            words.push(s_and_saveexec_b32(21, VCC_LO)); // s_and_saveexec_b32 s21, vcc_lo
+            words.extend_from_slice(&s_load_dwordx8_soffset(12, 0, 22));
+            words.extend_from_slice(&image_load_2d(4, 2, 12, 0xF));
+            words.push(s_xor_b32(EXEC_LO, EXEC_LO, 21));
+            let rel = -((words.len() + 1 - loop_start) as i16);
+            words.push(s_cbranch_execnz(rel));
+
+            words.push(s_mov_b32(EXEC_LO, 20)); // restore EXEC
+            let (layout, used, io, outputs) = if stage == HwStage::Ps {
+                words.extend_from_slice(&[0xF800_180F, 0x0706_0504, S_ENDPGM]);
+                let target = super::SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 16,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 15,
+                    half: false,
+                };
+                (
+                    vec![RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    }],
+                    vec![UsedResource {
+                        kind: ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 0,
+                        slot: 0,
+                    }],
+                    StageIo::Ps {
+                        inputs: Vec::new(),
+                        input_addr: 0,
+                        db_shader_control: 0,
+                        cb_shader_mask: 0xf,
+                        patches: Vec::new(),
+                    },
+                    vec![target],
+                )
+            } else {
+                words.extend_from_slice(&buffer_store_dword(4, 8, 0));
+                words.push(S_ENDPGM);
+                (
+                    vec![
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    vec![
+                        UsedResource {
+                            kind: ResourceType::Srv,
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            lower_bound: 0,
+                            stride: 0,
+                            dwords: 8,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        UsedResource {
+                            kind: ResourceType::Uav,
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            lower_bound: 0,
+                            stride: 0,
+                            dwords: 4,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    StageIo::Cs(ComputeIo {
+                        rsrc2: 7 << 1,
+                        threads: [32, 1, 1],
+                    }),
+                    Vec::new(),
+                )
+            };
+
+            let native = NativeProgram {
+                stage,
+                wave64: false,
+                vgprs: 8,
+                layout,
+                used,
+                io,
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            super::TEST_PS_KEEP_WATERFALL.set(Some(keep));
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs,
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let handles = super::super::shader::HEAP_HANDLES.with(|h| h.borrow().clone());
+            super::TEST_PS_KEEP_WATERFALL.set(None);
+            (res, lowered, handles)
+        };
+
+        // Pixel shader, flag OFF: offset waterfall is collapsed and emits nonUniform=true.
+        let (ps_off_res, ps_off_low, ps_off_handles) = run(HwStage::Ps, false);
+        assert!(!ps_off_res.waterfall.loads.is_empty(), "expected collapsed PS waterfall loads with flag OFF");
+        assert!(!ps_off_res.waterfall.compares.is_empty(), "expected collapsed PS waterfall compares with flag OFF");
+        assert!(
+            ps_off_handles.iter().any(|&(_, non_uniform)| non_uniform),
+            "expected nonUniform=true heap handle with flag OFF, got {ps_off_handles:?}"
+        );
+
+        // Pixel shader, flag ON: offset waterfall loop is kept and heap handle stays uniform.
+        let (ps_on_res, ps_on_low, ps_on_handles) = run(HwStage::Ps, true);
+        assert!(ps_on_res.waterfall.loads.is_empty(), "expected PS offset waterfall loads kept with flag ON");
+        assert!(ps_on_res.waterfall.compares.is_empty(), "expected PS offset waterfall compares kept with flag ON");
+        assert!(
+            !ps_on_handles.is_empty() && ps_on_handles.iter().all(|&(_, non_uniform)| !non_uniform),
+            "expected all uniform heap handles with flag ON, got {ps_on_handles:?}"
+        );
+        assert_ne!(ps_off_low.dxil, ps_on_low.dxil, "flag OFF and ON should emit distinct DXIL");
+
+        // Compute shader, flag ON: unaffected, still collapses the offset waterfall.
+        let (cs_on_res, cs_on_low, cs_on_handles) = run(HwStage::Cs, true);
+        assert!(!cs_on_res.waterfall.loads.is_empty(), "expected CS waterfall still collapsed with flag ON");
+        assert!(
+            cs_on_handles.iter().any(|&(_, non_uniform)| non_uniform),
+            "expected CS heap handle to remain nonUniform=true with flag ON, got {cs_on_handles:?}"
+        );
+
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = ps_off_low.dxil.clone();
+            v.validate(&mut copy).expect("PS flag OFF DXIL validation failed");
+            let mut copy = ps_on_low.dxil.clone();
+            v.validate(&mut copy).expect("PS flag ON DXIL validation failed");
+            let mut copy = cs_on_low.dxil.clone();
+            v.validate(&mut copy).expect("CS flag ON DXIL validation failed");
         }
     }
 
